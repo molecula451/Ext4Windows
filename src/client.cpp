@@ -205,6 +205,7 @@ int client_main(int argc, wchar_t* argv[])
     // If only one image, a specific drive letter can be given.
     if (subcmd == L"mount") {
         bool rw = true;
+        bool publish_global = false;
         std::string explicit_drive = "";
         std::vector<std::wstring> paths;
 
@@ -213,6 +214,7 @@ int client_main(int argc, wchar_t* argv[])
             if (wcscmp(argv[i], L"--rw") == 0) { rw = true; continue; }
             if (wcscmp(argv[i], L"--ro") == 0) { rw = false; continue; }
             if (wcscmp(argv[i], L"--debug") == 0) continue;
+            if (wcscmp(argv[i], L"--global") == 0) { publish_global = true; continue; }
 
             // Check if it looks like a drive letter (1-2 chars, A-Z)
             size_t len = wcslen(argv[i]);
@@ -267,6 +269,7 @@ int client_main(int argc, wchar_t* argv[])
             std::string cmd = "MOUNT " + drive;
             if (rw) cmd += " RW";
             else    cmd += " RO";
+            if (publish_global) cmd += " GLOBAL";
             cmd += " " + source;
 
             int rc = send_and_print(cmd);
@@ -307,12 +310,15 @@ int client_main(int argc, wchar_t* argv[])
     if (subcmd == L"scan") {
         // Parse flags — default to read-write like mount
         bool rw = true;
+        bool publish_global = false;
         std::string drive = "";
         for (int i = sub_idx + 1; i < argc; i++) {
             if (wcscmp(argv[i], L"--rw") == 0) {
                 rw = true;
             } else if (wcscmp(argv[i], L"--ro") == 0) {
                 rw = false;
+            } else if (wcscmp(argv[i], L"--global") == 0) {
+                publish_global = true;
             } else if (wcslen(argv[i]) >= 1 && wcslen(argv[i]) <= 2
                        && ((argv[i][0] >= L'A' && argv[i][0] <= L'Z')
                         || (argv[i][0] >= L'a' && argv[i][0] <= L'z'))) {
@@ -458,7 +464,9 @@ int client_main(int argc, wchar_t* argv[])
 
         // Send MOUNT_PARTITION command
         std::string cmd = "MOUNT_PARTITION " + drive + " "
-                        + (rw ? "RW" : "RO") + " " + selected.device_path;
+                        + (rw ? "RW" : "RO")
+                        + (publish_global ? " GLOBAL " : " ")
+                        + selected.device_path;
         return send_and_print(cmd);
     }
 

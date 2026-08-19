@@ -27,6 +27,7 @@
 #include "client.hpp"
 #include "interactive.hpp"
 #include "banner.hpp"
+#include "global_mount.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -742,6 +743,7 @@ int wmain(int argc, wchar_t* argv[])
             wcscmp(argv[i], L"--server-daemon") == 0 ||
             wcscmp(argv[i], L"--scan-save") == 0 ||
             wcscmp(argv[i], L"--open-device") == 0 ||
+            wcscmp(argv[i], L"--global-helper") == 0 ||
             wcscmp(argv[i], L"--scan") == 0 ||
             wcscmp(argv[i], L"--tui") == 0) {
             subcmd_idx = i;
@@ -762,6 +764,14 @@ int wmain(int argc, wchar_t* argv[])
         }
 
         // Server mode: relaunch as detached background process and exit
+        if (wcscmp(subcmd, L"--global-helper") == 0 &&
+            argc > subcmd_idx + 4) {
+            return run_global_mount_helper(argv[subcmd_idx + 1],
+                                           argv[subcmd_idx + 2],
+                                           argv[subcmd_idx + 3],
+                                           argv[subcmd_idx + 4]);
+        }
+
         if (wcscmp(subcmd, L"--server") == 0) {
             wchar_t exe_path[MAX_PATH] = {};
             GetModuleFileNameW(nullptr, exe_path, MAX_PATH);

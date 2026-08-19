@@ -59,6 +59,14 @@ target_compile_definitions(test_blockdev PRIVATE
     EXT4W_TEST_IMAGE="${EXT4W_TEST_IMAGE}"
 )
 
+add_executable(test_global_mount
+    test_global_mount.cpp
+    ${CMAKE_SOURCE_DIR}/src/global_mount.cpp
+)
+target_include_directories(test_global_mount PRIVATE ${TEST_INCLUDES})
+target_link_libraries(test_global_mount PRIVATE catch2_main)
+target_compile_definitions(test_global_mount PRIVATE UNICODE _UNICODE NOMINMAX)
+
 # Register all tests with CTest. Testing is enabled by the top-level project so
 # CMake also generates build/CTestTestfile.cmake for root-level discovery.
 add_test(NAME validation    COMMAND test_validation)
@@ -67,3 +75,4 @@ add_test(NAME timestamps    COMMAND test_timestamps)
 add_test(NAME permissions   COMMAND test_permissions)
 add_test(NAME format_size   COMMAND test_format_size)
 add_test(NAME blockdev      COMMAND test_blockdev)
+add_test(NAME global_mount  COMMAND test_global_mount)

@@ -27,6 +27,7 @@ target_include_directories(lwext4 PUBLIC
 add_executable(ext4windows
     src/main.cpp
     src/banner.cpp
+    src/global_mount.cpp
     src/ext4_filesystem.cpp
     src/blockdev_file.cpp
     src/blockdev_partition.cpp
