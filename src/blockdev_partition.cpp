@@ -16,6 +16,7 @@
 
 #include "blockdev_partition.hpp"
 #include "debug_log.hpp"
+#include "latency_trace.hpp"
 
 #include <windows.h>
 #include <cstdio>
@@ -126,7 +127,18 @@ static int part_bread(struct ext4_blockdev* bdev, void* buf, uint64_t blk_id,
     if (!aligned_buf)
         return ENOMEM;
 
-    if (!ReadFile(data->handle, aligned_buf, bytes_to_read, &bytes_read, nullptr)) {
+    const bool trace_read = latency_trace::enabled();
+    latency_trace::clock::time_point read_start;
+    if (trace_read)
+        read_start = latency_trace::clock::now();
+    const BOOL read_ok = ReadFile(data->handle, aligned_buf, bytes_to_read,
+                                  &bytes_read, nullptr);
+    if (trace_read) {
+        latency_trace::record_raw_read("ReadFile", latency_trace::elapsed_us(read_start),
+                                       blk_cnt, bytes_to_read, read_ok != FALSE);
+    }
+
+    if (!read_ok) {
         dbg("part_bread: ReadFile failed blk=%llu cnt=%u err=%lu",
             blk_id, blk_cnt, GetLastError());
         _aligned_free(aligned_buf);

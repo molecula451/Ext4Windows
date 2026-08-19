@@ -16,6 +16,9 @@
 
 #include "ext4_filesystem.hpp"
 #include "debug_log.hpp"
+#include "latency_trace.hpp"
+#include "cache_config.hpp"
+#include "fileinfo_config.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -23,6 +26,16 @@
 #include <string>
 #include <vector>
 #include <sddl.h>
+
+extern "C" {
+#include <ext4_misc.h>
+}
+
+// Keep the call sites readable while routing only this translation unit's
+// open/close/read calls through the opt-in timers.
+#define ext4_fopen latency_trace::ext4_fopen_timed
+#define ext4_fclose latency_trace::ext4_fclose_timed
+#define ext4_fread latency_trace::ext4_fread_timed
 
 // Global mutex shared by ALL Ext4FileSystem instances.
 // lwext4 uses global internal state (mount table, device registry),
@@ -77,6 +90,31 @@ std::string Ext4FileSystem::ToExt4Path(const wchar_t* win_path)
 Ext4FileSystem* Ext4FileSystem::GetSelf(FSP_FILE_SYSTEM* FileSystem)
 {
     return static_cast<Ext4FileSystem*>(FileSystem->UserContext);
+}
+
+void Ext4FileSystem::ResetDirectoryCursor(Ext4FileContext* ctx)
+{
+    if (!ctx || !ctx->is_directory)
+        return;
+
+    if (ctx->dir_cursor_open) {
+        ext4_dir_close(&ctx->dir);
+        ctx->dir_cursor_open = false;
+    }
+    std::memset(&ctx->dir, 0, sizeof(ctx->dir));
+    ctx->dir_cursor_valid = false;
+    ctx->dir_cursor_pending = false;
+    ctx->dir_last_marker.clear();
+    ctx->dir_pending_name.clear();
+}
+
+void Ext4FileSystem::InvalidateDirectoryCursors()
+{
+    for (void* value : valid_contexts_) {
+        auto* ctx = static_cast<Ext4FileContext*>(value);
+        if (ctx && ctx->is_directory)
+            ResetDirectoryCursor(ctx);
+    }
 }
 
 Ext4FileSystem::Ext4FileSystem()
@@ -142,6 +180,26 @@ NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_
     }
     dbg("Mount: ext4_mount OK");
 
+    // lwext4 creates one lazy block cache per mounted filesystem. Its
+    // compile-time default is intentionally small, so enlarge the already
+    // initialized cache immediately after ext4_mount and before recovery or
+    // any WinFsp callback can touch the filesystem.
+    if (bdev_->bc) {
+        const uint32_t block_size = bdev_->bc->itemsize;
+        const uint32_t previous_blocks = bdev_->bc->cnt;
+        const char* cache_override = std::getenv("EXT4W_CACHE_BLOCKS");
+        const uint32_t configured_blocks =
+            ext4w_cache::apply_to_blockdev(bdev_, cache_override);
+        dbg("Mount: block cache blocks=%u (was %u) block_size=%u "
+            "capacity_bytes=%llu%s",
+            configured_blocks, previous_blocks, block_size,
+            static_cast<unsigned long long>(
+                ext4w_cache::capacity_bytes(configured_blocks, block_size)),
+            cache_override ? " override" : " default");
+    } else {
+        dbg("Mount: block cache unavailable after ext4_mount");
+    }
+
     // Journal recovery: replay any pending transactions from a previous
     // unclean shutdown (e.g. power loss, crash). This is safe to call even
     // if the filesystem has no journal — lwext4 simply returns EOK.
@@ -171,7 +229,19 @@ NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_
     volume_params.SectorSize = 512;
     volume_params.SectorsPerAllocationUnit = 8;  // 4KB allocation unit
     volume_params.MaxComponentLength = 255;
-    volume_params.FileInfoTimeout = 1000;  // cache metadata for 1 second
+    const char* fileinfo_timeout_override =
+        std::getenv("EXT4W_FILEINFO_TIMEOUT_MS");
+    const uint32_t fileinfo_timeout_ms =
+        ext4w_fileinfo::configured_timeout_ms(fileinfo_timeout_override);
+    volume_params.FileInfoTimeout = fileinfo_timeout_ms;
+    // DirInfoTimeout controls metadata returned in ReadDirectory buffers.
+    // Keep it aligned with FileInfoTimeout so Explorer navigation benefits
+    // from the same cache window.
+    volume_params.DirInfoTimeoutValid = TRUE;
+    volume_params.DirInfoTimeout = fileinfo_timeout_ms;
+    dbg("Mount: FileInfoTimeout=%u ms%s",
+        fileinfo_timeout_ms,
+        fileinfo_timeout_override ? " override" : " default");
     volume_params.CaseSensitiveSearch = FALSE;
     volume_params.CasePreservedNames = TRUE;
     volume_params.UnicodeOnDisk = TRUE;
@@ -265,7 +335,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnGetVolumeInfo(FSP_FILE_SYSTEM* FileSystem,
     FSP_FSCTL_VOLUME_INFO* VolumeInfo)
 {
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("GetVolumeInfo", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
     dbg("GetVolumeInfo");
     struct ext4_mount_stats stats;
     std::memset(&stats, 0, sizeof(stats));
@@ -314,60 +385,49 @@ NTSTATUS Ext4FileSystem::FillFileInfo(const char* path,
 {
     std::memset(FileInfo, 0, sizeof(*FileInfo));
 
-    // Try to open as file first
-    ext4_file f;
-    std::memset(&f, 0, sizeof(f));
+    // ext4_raw_inode_fill resolves the path once and copies the complete
+    // inode into `inode`. The old implementation resolved the same path up
+    // to six times (file/dir probe, mode, and four timestamp getters).
+    struct ext4_inode inode;
+    std::memset(&inode, 0, sizeof(inode));
+    uint32_t inode_number = 0;
+    if (ext4_raw_inode_fill(path, &inode_number, &inode) != EOK)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    (void)inode_number; // Preserve the existing WinFsp IndexNumber semantics (zero).
 
-    bool is_directory = false;
-    int rc = ext4_fopen(&f, path, "rb");
-    if (rc == EOK) {
-        // It's a file
-        FileInfo->FileAttributes = FILE_ATTRIBUTE_NORMAL;
-        FileInfo->FileSize = ext4_fsize(&f);
-        FileInfo->AllocationSize =
-            (FileInfo->FileSize + 4095) & ~4095ULL; // Round up to 4KB
-        ext4_fclose(&f);
-    } else {
-        // Try as directory
-        ext4_dir d;
-        std::memset(&d, 0, sizeof(d));
+    // ext4_raw_inode_fill does not expose its mount superblock, so use the
+    // on-disk little-endian fields directly. These are the same fields read
+    // by lwext4's inode accessors; this also preserves 64-bit file sizes.
+    const uint32_t mode = to_le16(inode.mode);
+    const uint32_t inode_type = mode & EXT4_INODE_MODE_TYPE_MASK;
+    const bool is_directory = inode_type == EXT4_INODE_MODE_DIRECTORY;
 
-        rc = ext4_dir_open(&d, path);
-        if (rc != EOK)
-            return STATUS_OBJECT_NAME_NOT_FOUND;
+    // ext4_fopen/ext4_dir_open historically reject symlinks and unsupported
+    // inode types in this filesystem adapter. Keep that WinFsp-visible
+    // behavior instead of accidentally presenting a symlink as a regular file.
+    if (inode_type != EXT4_INODE_MODE_FILE && !is_directory)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
 
+    if (is_directory) {
         FileInfo->FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
         FileInfo->FileSize = 0;
         FileInfo->AllocationSize = 0;
-        ext4_dir_close(&d);
-        is_directory = true;
+    } else {
+        FileInfo->FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        FileInfo->FileSize = static_cast<uint64_t>(to_le32(inode.size_lo)) |
+            (static_cast<uint64_t>(to_le32(inode.size_hi)) << 32);
+        FileInfo->AllocationSize =
+            (FileInfo->FileSize + 4095) & ~4095ULL; // Round up to 4KB
     }
 
     // ── Linux permission mapping ──────────────────────────────
     // Read the ext4 inode mode bits (standard POSIX format):
-    //   Bits 0-2: others (rwx)
-    //   Bits 3-5: group  (rwx)
-    //   Bits 6-8: owner  (rwx)
-    //   Bits 12-15: file type (regular, directory, symlink, etc.)
+    //   Bits 0-2: others (rwx); bits 3-5: group; bits 6-8: owner.
+    // In Python terms, this is like os.stat(path).st_mode & 0o777.
     //
-    // In Python terms: os.stat(file).st_mode & 0o777 gives the
-    // permission bits. 0o755 = rwxr-xr-x, 0o644 = rw-r--r--.
-    //
-    // We map these to Windows file attributes:
-    //   - If owner has no write permission → FILE_ATTRIBUTE_READONLY
-    //   - Hidden files (name starts with '.') → FILE_ATTRIBUTE_HIDDEN
-    //
-    // Docs: https://en.cppreference.com/w/cpp/filesystem/perms
-    //       https://learn.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants
-    uint32_t mode = 0;
-    if (ext4_mode_get(path, &mode) == EOK) {
-        // Check owner write permission: bit 7 (0200 in octal)
-        // This is like checking: (st_mode & stat.S_IWUSR) in Python
-        bool owner_can_write = (mode & 0200) != 0;
-        if (!owner_can_write && !is_directory) {
-            FileInfo->FileAttributes |= FILE_ATTRIBUTE_READONLY;
-        }
-    }
+    // We map a non-writable regular file to FILE_ATTRIBUTE_READONLY.
+    if ((mode & 0200) == 0 && !is_directory)
+        FileInfo->FileAttributes |= FILE_ATTRIBUTE_READONLY;
 
     // Hidden files: in Linux, files starting with '.' are hidden.
     // Map this to FILE_ATTRIBUTE_HIDDEN on Windows so they don't
@@ -383,11 +443,10 @@ NTSTATUS Ext4FileSystem::FillFileInfo(const char* path,
     // Difference = 11644473600 seconds
     const uint64_t EPOCH_DIFF = 116444736000000000ULL; // in 100ns units
 
-    uint32_t atime = 0, mtime = 0, ctime = 0, crtime = 0;
-    ext4_atime_get(path, &atime);
-    ext4_mtime_get(path, &mtime);
-    ext4_ctime_get(path, &ctime);
-    ext4_crtime_get(path, &crtime);  // real creation time (ext4 extended inode)
+    uint32_t atime = to_le32(inode.access_time);
+    uint32_t mtime = to_le32(inode.modification_time);
+    uint32_t ctime = to_le32(inode.change_inode_time);
+    uint32_t crtime = to_le32(inode.crtime);
 
     // If crtime is not available (old filesystem), fall back to ctime
     if (crtime == 0)
@@ -416,7 +475,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnGetSecurityByName(FSP_FILE_SYSTEM* FileSystem,
 {
 
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("GetSecurityByName", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
     std::string path = self->ToExt4Path(FileName);
     dbg("GetSecurityByName: '%s'", path.c_str());
     // Check if the file/directory exists and get attributes
@@ -552,7 +612,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnCreate(FSP_FILE_SYSTEM* FileSystem,
     PVOID* PFileContext, FSP_FSCTL_FILE_INFO* FileInfo)
 {
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("Create", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
 
     // NOTE: We intentionally do NOT free deferred_delete_ contexts here.
     // Freeing memory allows 'new' to reuse the same address, which causes
@@ -581,6 +642,10 @@ NTSTATUS NTAPI Ext4FileSystem::OnCreate(FSP_FILE_SYSTEM* FileSystem,
         ext4_fclose(&f);
     }
 
+    // A namespace mutation invalidates every open directory cursor. Existing
+    // cursors must not continue across a changed directory layout.
+    self->InvalidateDirectoryCursors();
+
     // Don't keep ext4 handles open — each callback opens its own.
     NTSTATUS status = self->FillFileInfo(path.c_str(), FileInfo);
     if (!NT_SUCCESS(status))
@@ -604,7 +669,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnOverwrite(FSP_FILE_SYSTEM* FileSystem,
 {
     // Overwrite: truncate existing file to 0 bytes and reopen for writing.
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("Overwrite", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
     auto* ctx = static_cast<Ext4FileContext*>(FileContext);
     if (!ctx || ctx->is_directory)
         return STATUS_INVALID_DEVICE_REQUEST;
@@ -630,7 +696,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnOpen(FSP_FILE_SYSTEM* FileSystem,
 {
 
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("Open", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
 
     // NOTE: We intentionally do NOT free deferred_delete_ contexts here.
     // See OnCreate comment for the ABA problem explanation.
@@ -679,7 +746,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnOpen(FSP_FILE_SYSTEM* FileSystem,
 VOID NTAPI Ext4FileSystem::OnClose(FSP_FILE_SYSTEM* FileSystem, PVOID FileContext)
 {
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("Close", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
     auto* ctx = static_cast<Ext4FileContext*>(FileContext);
     if (!ctx) return;
 
@@ -690,6 +758,8 @@ VOID NTAPI Ext4FileSystem::OnClose(FSP_FILE_SYSTEM* FileSystem, PVOID FileContex
         return;
     }
     self->valid_contexts_.erase(ctx);
+
+    Ext4FileSystem::ResetDirectoryCursor(ctx);
 
     dbg("Close: '%ls' is_dir=%d closed=%d",
         ctx->path.c_str(), (int)ctx->is_directory, (int)ctx->closed);
@@ -706,7 +776,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnRead(FSP_FILE_SYSTEM* FileSystem,
 {
 
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("Read", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
     auto* ctx = static_cast<Ext4FileContext*>(FileContext);
     if (!ctx || ctx->is_directory)
         return STATUS_INVALID_DEVICE_REQUEST;
@@ -749,7 +820,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnWrite(FSP_FILE_SYSTEM* FileSystem,
     PULONG PBytesTransferred, FSP_FSCTL_FILE_INFO* FileInfo)
 {
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("Write", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
     auto* ctx = static_cast<Ext4FileContext*>(FileContext);
     if (!ctx || ctx->is_directory)
         return STATUS_INVALID_DEVICE_REQUEST;
@@ -805,64 +877,47 @@ NTSTATUS NTAPI Ext4FileSystem::OnReadDirectory(FSP_FILE_SYSTEM* FileSystem,
 {
 
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("ReadDirectory", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
     auto* ctx = static_cast<Ext4FileContext*>(FileContext);
     if (!ctx || !ctx->is_directory)
         return STATUS_INVALID_DEVICE_REQUEST;
     std::string dir_path = self->ToExt4Path(ctx->path.c_str());
     dbg("ReadDirectory: '%s'", dir_path.c_str());
 
-    // Open directory locally for enumeration — we don't keep handles
-    // open in the context to avoid leaks from WinFsp mismatched Close calls.
-    ext4_dir d;
-    std::memset(&d, 0, sizeof(d));
-
-    int rc = ext4_dir_open(&d, dir_path.c_str());
-    if (rc != EOK)
-        return STATUS_UNSUCCESSFUL;
-
+    bool fast_path = false;
     bool past_marker = (Marker == nullptr);
-    const ext4_direntry* entry;
 
-    while ((entry = ext4_dir_entry_next(&d)) != nullptr) {
-        // Skip . and ..
-        if (entry->name_length == 1 && entry->name[0] == '.')
-            continue;
-        if (entry->name_length == 2 && entry->name[0] == '.' && entry->name[1] == '.')
-            continue;
+    // A null marker always starts a fresh enumeration. A matching marker is
+    // the only case where the cursor may be trusted to continue in place.
+    if (Marker == nullptr || !ctx->dir_cursor_open ||
+        !ctx->dir_cursor_valid || ctx->dir_last_marker != Marker) {
+        ResetDirectoryCursor(ctx);
+        if (ext4_dir_open(&ctx->dir, dir_path.c_str()) != EOK)
+            return STATUS_UNSUCCESSFUL;
+        ctx->dir_cursor_open = true;
+        ctx->dir_cursor_valid = true;
+        trace.dir_reopen_count++;
+    } else {
+        fast_path = true;
+        trace.dir_cursor_fast_path = 1;
+    }
 
-        // Convert entry name to wide string
-        char name_buf[256] = {};
-        std::memcpy(name_buf, entry->name, entry->name_length);
-        name_buf[entry->name_length] = '\0';
-
-        wchar_t wide_name[256] = {};
-        MultiByteToWideChar(CP_UTF8, 0, name_buf, -1, wide_name, 256);
-
-        // Skip entries before the marker
-        if (!past_marker) {
-            if (wcscmp(wide_name, Marker) == 0)
-                past_marker = true;
-            continue;
-        }
-
-        // Build full path for stat
+    const wchar_t* marker = Marker;
+    auto emit_name = [&](const std::string& name, const wchar_t* wide_name) {
         std::string entry_path = dir_path;
         if (entry_path.back() != '/')
             entry_path += '/';
-        entry_path += name_buf;
+        entry_path += name;
 
-        // Get file info
         FSP_FSCTL_FILE_INFO file_info;
         std::memset(&file_info, 0, sizeof(file_info));
         self->FillFileInfo(entry_path.c_str(), &file_info);
 
-        // Build dir info entry
         union {
             UINT8 bytes[sizeof(FSP_FSCTL_DIR_INFO) + 256 * sizeof(WCHAR)];
             FSP_FSCTL_DIR_INFO info;
         } dir_info_buf;
-
         std::memset(&dir_info_buf, 0, sizeof(dir_info_buf));
         dir_info_buf.info.Size = static_cast<UINT16>(
             offsetof(FSP_FSCTL_DIR_INFO, FileNameBuf) +
@@ -871,15 +926,65 @@ NTSTATUS NTAPI Ext4FileSystem::OnReadDirectory(FSP_FILE_SYSTEM* FileSystem,
         wcscpy_s(dir_info_buf.info.FileNameBuf, 256, wide_name);
 
         if (!FspFileSystemAddDirInfo(&dir_info_buf.info, Buffer, Length,
-                                      PBytesTransferred))
+                                      PBytesTransferred)) {
+            ctx->dir_cursor_pending = true;
+            ctx->dir_pending_name = name;
+            return false;
+        }
+
+        ctx->dir_cursor_pending = false;
+        ctx->dir_pending_name.clear();
+        ctx->dir_last_marker.assign(wide_name);
+        return true;
+    };
+
+    // If the previous buffer consumed one entry that did not fit, emit it
+    // before advancing the ext4 cursor again.
+    if (fast_path && ctx->dir_cursor_pending) {
+        wchar_t wide_name[256] = {};
+        MultiByteToWideChar(CP_UTF8, 0, ctx->dir_pending_name.c_str(), -1,
+                            wide_name, 256);
+        if (!emit_name(ctx->dir_pending_name, wide_name)) {
+            FspFileSystemAddDirInfo(nullptr, Buffer, Length, PBytesTransferred);
+            return STATUS_SUCCESS;
+        }
+    }
+
+    const ext4_direntry* entry;
+    while ((entry = ext4_dir_entry_next(&ctx->dir)) != nullptr) {
+        trace.dir_entries_scanned++;
+
+        char name_buf[256] = {};
+        std::memcpy(name_buf, entry->name, entry->name_length);
+        name_buf[entry->name_length] = '\0';
+
+        wchar_t wide_name[256] = {};
+        MultiByteToWideChar(CP_UTF8, 0, name_buf, -1, wide_name, 256);
+
+        if (entry->name_length == 1 && entry->name[0] == '.')
+            continue;
+        if (entry->name_length == 2 && entry->name[0] == '.' && entry->name[1] == '.')
+            continue;
+
+        if (!past_marker) {
+            trace.dir_marker_rescan_entries++;
+            if (wcscmp(wide_name, marker) == 0)
+                past_marker = true;
+            continue;
+        }
+
+        if (!emit_name(name_buf, wide_name))
             break;
     }
 
-    // Signal end of directory
+    // A missing marker is not a valid continuation state. Keep the cursor
+    // closed/invalid so a subsequent request cannot accidentally continue at
+    // an unrelated position.
+    if (Marker != nullptr && !past_marker) {
+        ResetDirectoryCursor(ctx);
+    }
+
     FspFileSystemAddDirInfo(nullptr, Buffer, Length, PBytesTransferred);
-
-    ext4_dir_close(&d);
-
     return STATUS_SUCCESS;
 }
 
@@ -888,7 +993,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnGetFileInfo(FSP_FILE_SYSTEM* FileSystem,
 {
 
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("GetFileInfo", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
     auto* ctx = static_cast<Ext4FileContext*>(FileContext);
     if (!ctx) return STATUS_INVALID_HANDLE;
     std::string path = self->ToExt4Path(ctx->path.c_str());
@@ -906,7 +1012,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnSetBasicInfo(FSP_FILE_SYSTEM* FileSystem,
 {
 
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("SetBasicInfo", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
 
     auto* ctx = static_cast<Ext4FileContext*>(FileContext);
     if (!ctx) return STATUS_INVALID_HANDLE;
@@ -952,7 +1059,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnSetFileSize(FSP_FILE_SYSTEM* FileSystem,
 {
 
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("SetFileSize", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
 
     auto* ctx = static_cast<Ext4FileContext*>(FileContext);
     if (!ctx || ctx->is_directory)
@@ -987,7 +1095,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnCanDelete(FSP_FILE_SYSTEM* FileSystem,
 {
     // Check if a file/directory can be deleted (directories must be empty).
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("CanDelete", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
     auto* ctx = static_cast<Ext4FileContext*>(FileContext);
     if (!ctx) return STATUS_INVALID_HANDLE;
     dbg("CanDelete: '%ls' is_dir=%d", ctx->path.c_str(), (int)ctx->is_directory);
@@ -1034,7 +1143,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnRename(FSP_FILE_SYSTEM* FileSystem,
     // lwext4 cannot rename a file while it has an open handle, so we must
     // close the handle first, perform the rename, then reopen with the new path.
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("Rename", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
     auto* ctx = static_cast<Ext4FileContext*>(FileContext);
 
     // Use ctx->path for the old path — WinFsp may pass FileName in
@@ -1073,6 +1183,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnRename(FSP_FILE_SYSTEM* FileSystem,
     if (ctx)
         ctx->path.assign(NewFileName);
 
+    self->InvalidateDirectoryCursors();
+
     return STATUS_SUCCESS;
 }
 
@@ -1081,7 +1193,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnFlush(FSP_FILE_SYSTEM* FileSystem,
 {
 
     auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::CallbackScope trace("Flush", self->bdev_);
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
     dbg("Flush");
     if (!self->read_only_)
         ext4_cache_flush(self->mount_point_.c_str());
@@ -1098,12 +1211,12 @@ NTSTATUS NTAPI Ext4FileSystem::OnFlush(FSP_FILE_SYSTEM* FileSystem,
 VOID NTAPI Ext4FileSystem::OnCleanup(FSP_FILE_SYSTEM* FileSystem,
     PVOID FileContext, PWSTR FileName, ULONG Flags)
 {
-
+    auto* self = GetSelf(FileSystem);
+    latency_trace::CallbackScope trace("Cleanup", self->bdev_);
     if (!FileContext || !FileName)
         return;
 
-    auto* self = GetSelf(FileSystem);
-    std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
+    latency_trace::TimedMutexLock lock(Ext4FileSystem::global_ext4_mutex());
     auto* ctx = static_cast<Ext4FileContext*>(FileContext);
     std::string path = self->ToExt4Path(ctx->path.c_str());
     dbg("Cleanup: '%s' flags=0x%lx delete=%d",
@@ -1119,6 +1232,7 @@ VOID NTAPI Ext4FileSystem::OnCleanup(FSP_FILE_SYSTEM* FileSystem,
             ext4_fremove(path.c_str());
 
         ext4_cache_flush(self->mount_point_.c_str());
+        self->InvalidateDirectoryCursors();
         ctx->closed = true;
     }
 

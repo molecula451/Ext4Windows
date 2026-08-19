@@ -20,12 +20,57 @@
 
 #include <catch_amalgamated.hpp>
 #include <windows.h>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
 
 #include "blockdev_file.hpp"
 #include "blockdev_partition.hpp"
+#include "cache_config.hpp"
+#include "fileinfo_config.hpp"
 
 extern "C" {
 #include <ext4.h>
+#include <ext4_misc.h>
+}
+
+static bool test_image_exists()
+{
+    return GetFileAttributesA(EXT4W_TEST_IMAGE) != INVALID_FILE_ATTRIBUTES;
+}
+
+static bool read_raw_inode(const char* path, struct ext4_inode* inode,
+                           uint32_t* inode_number = nullptr)
+{
+    std::memset(inode, 0, sizeof(*inode));
+    return ext4_raw_inode_fill(path, inode_number, inode) == EOK;
+}
+
+TEST_CASE("cache capacity defaults and overrides are block-size aware",
+          "[cache]")
+{
+    CHECK(ext4w_cache::configured_blocks(4096, nullptr) == 16384);
+    CHECK(ext4w_cache::capacity_bytes(16384, 4096) == 64ULL * 1024ULL * 1024ULL);
+
+    // The default remains 16,384 blocks, but its byte cost is lower on
+    // smaller-block filesystems and is capped near 64 MiB for larger blocks.
+    CHECK(ext4w_cache::configured_blocks(1024, nullptr) == 16384);
+    CHECK(ext4w_cache::configured_blocks(65536, nullptr) == 1024);
+
+    CHECK(ext4w_cache::configured_blocks(4096, "8192") == 8192);
+    CHECK(ext4w_cache::configured_blocks(4096, "0") == 16384);
+    CHECK(ext4w_cache::configured_blocks(4096, "not-a-number") == 16384);
+}
+
+TEST_CASE("FileInfoTimeout defaults and overrides are validated", "[config]")
+{
+    CHECK(ext4w_fileinfo::configured_timeout_ms(nullptr) == 10000);
+    CHECK(ext4w_fileinfo::configured_timeout_ms("") == 10000);
+    CHECK(ext4w_fileinfo::configured_timeout_ms("1000") == 1000);
+    CHECK(ext4w_fileinfo::configured_timeout_ms("60000") == 60000);
+    CHECK(ext4w_fileinfo::configured_timeout_ms("0") == 10000);
+    CHECK(ext4w_fileinfo::configured_timeout_ms("not-a-number") == 10000);
 }
 
 // ============================================================
@@ -35,7 +80,7 @@ extern "C" {
 TEST_CASE("create_file_blockdev returns valid pointer for existing file", "[blockdev][file]")
 {
     struct ext4_blockdev* bdev = create_file_blockdev(
-        "C:/Users/Mateus/Ext4Windows/test.img");
+        EXT4W_TEST_IMAGE);
     REQUIRE(bdev != nullptr);
     destroy_file_blockdev(bdev);
 }
@@ -68,7 +113,7 @@ TEST_CASE("create_file_blockdev: multiple create/destroy cycles", "[blockdev][fi
     // Ensure no resource leaks over repeated cycles
     for (int i = 0; i < 10; i++) {
         struct ext4_blockdev* bdev = create_file_blockdev(
-            "C:/Users/Mateus/Ext4Windows/test.img");
+            EXT4W_TEST_IMAGE);
         REQUIRE(bdev != nullptr);
         destroy_file_blockdev(bdev);
     }
@@ -117,8 +162,11 @@ TEST_CASE("create_partition_blockdev: read-only vs read-write", "[blockdev][part
 
 TEST_CASE("ext4 mount and unmount cycle", "[blockdev][ext4][integration]")
 {
+    if (!test_image_exists())
+        SKIP("test.img fixture is not present");
+
     struct ext4_blockdev* bdev = create_file_blockdev(
-        "C:/Users/Mateus/Ext4Windows/test.img");
+        EXT4W_TEST_IMAGE);
     REQUIRE(bdev != nullptr);
 
     int rc = ext4_device_register(bdev, "test_mount");
@@ -126,6 +174,12 @@ TEST_CASE("ext4 mount and unmount cycle", "[blockdev][ext4][integration]")
 
     rc = ext4_mount("test_mount", "/test_mnt/", true);
     REQUIRE(rc == EOK);
+
+    CHECK(ext4w_cache::apply_to_blockdev(bdev, nullptr) ==
+          ext4w_cache::configured_blocks(bdev->bc->itemsize, nullptr));
+    CHECK(ext4w_cache::capacity_bytes(bdev->bc->cnt,
+                                      bdev->bc->itemsize) <=
+          ext4w_cache::kDefaultBudgetBytes);
 
     rc = ext4_umount("/test_mnt/");
     CHECK(rc == EOK);
@@ -136,8 +190,11 @@ TEST_CASE("ext4 mount and unmount cycle", "[blockdev][ext4][integration]")
 
 TEST_CASE("ext4 read root directory", "[blockdev][ext4][integration]")
 {
+    if (!test_image_exists())
+        SKIP("test.img fixture is not present");
+
     struct ext4_blockdev* bdev = create_file_blockdev(
-        "C:/Users/Mateus/Ext4Windows/test.img");
+        EXT4W_TEST_IMAGE);
     REQUIRE(bdev != nullptr);
 
     REQUIRE(ext4_device_register(bdev, "test_readdir") == EOK);
@@ -169,8 +226,11 @@ TEST_CASE("ext4 read root directory", "[blockdev][ext4][integration]")
 
 TEST_CASE("ext4 read file contents", "[blockdev][ext4][integration]")
 {
+    if (!test_image_exists())
+        SKIP("test.img fixture is not present");
+
     struct ext4_blockdev* bdev = create_file_blockdev(
-        "C:/Users/Mateus/Ext4Windows/test.img");
+        EXT4W_TEST_IMAGE);
     REQUIRE(bdev != nullptr);
 
     REQUIRE(ext4_device_register(bdev, "test_fread") == EOK);
@@ -196,8 +256,11 @@ TEST_CASE("ext4 read file contents", "[blockdev][ext4][integration]")
 
 TEST_CASE("ext4 get file/dir info", "[blockdev][ext4][integration]")
 {
+    if (!test_image_exists())
+        SKIP("test.img fixture is not present");
+
     struct ext4_blockdev* bdev = create_file_blockdev(
-        "C:/Users/Mateus/Ext4Windows/test.img");
+        EXT4W_TEST_IMAGE);
     REQUIRE(bdev != nullptr);
 
     REQUIRE(ext4_device_register(bdev, "test_info") == EOK);
@@ -217,8 +280,11 @@ TEST_CASE("ext4 get file/dir info", "[blockdev][ext4][integration]")
 
 TEST_CASE("ext4 timestamps are readable", "[blockdev][ext4][integration]")
 {
+    if (!test_image_exists())
+        SKIP("test.img fixture is not present");
+
     struct ext4_blockdev* bdev = create_file_blockdev(
-        "C:/Users/Mateus/Ext4Windows/test.img");
+        EXT4W_TEST_IMAGE);
     REQUIRE(bdev != nullptr);
 
     REQUIRE(ext4_device_register(bdev, "test_time") == EOK);
@@ -241,6 +307,157 @@ TEST_CASE("ext4 timestamps are readable", "[blockdev][ext4][integration]")
     destroy_file_blockdev(bdev);
 }
 
+TEST_CASE("ext4 directory cursor continues without rescanning", "[blockdev][ext4][integration][readdir]")
+{
+    if (!test_image_exists())
+        SKIP("test.img fixture is not present");
+
+    struct ext4_blockdev* bdev = create_file_blockdev(EXT4W_TEST_IMAGE);
+    REQUIRE(bdev != nullptr);
+    REQUIRE(ext4_device_register(bdev, "test_cursor") == EOK);
+    REQUIRE(ext4_mount("test_cursor", "/test_cursor/", true) == EOK);
+
+    auto visible_names = [](ext4_dir* dir) {
+        std::vector<std::string> names;
+        const ext4_direntry* entry;
+        while ((entry = ext4_dir_entry_next(dir)) != nullptr) {
+            if ((entry->name_length == 1 && entry->name[0] == '.') ||
+                (entry->name_length == 2 && entry->name[0] == '.' &&
+                 entry->name[1] == '.'))
+                continue;
+            names.emplace_back(reinterpret_cast<const char*>(entry->name),
+                               entry->name_length);
+        }
+        return names;
+    };
+
+    ext4_dir first;
+    REQUIRE(ext4_dir_open(&first, "/test_cursor/") == EOK);
+    std::vector<std::string> all = visible_names(&first);
+    ext4_dir_close(&first);
+
+    if (all.size() < 2) {
+        ext4_umount("/test_cursor/");
+        ext4_device_unregister("test_cursor");
+        destroy_file_blockdev(bdev);
+        SKIP("test image does not contain enough visible entries");
+    }
+
+    ext4_dir cursor;
+    REQUIRE(ext4_dir_open(&cursor, "/test_cursor/") == EOK);
+    std::vector<std::string> first_buffer;
+    const ext4_direntry* entry;
+    while ((entry = ext4_dir_entry_next(&cursor)) != nullptr) {
+        if (entry->name_length == 1 && entry->name[0] == '.') continue;
+        if (entry->name_length == 2 && entry->name[0] == '.' && entry->name[1] == '.') continue;
+        first_buffer.emplace_back(reinterpret_cast<const char*>(entry->name),
+                                  entry->name_length);
+        break;
+    }
+    std::vector<std::string> continuation = visible_names(&cursor);
+    ext4_dir_close(&cursor);
+
+    REQUIRE(first_buffer.size() == 1);
+    CHECK(first_buffer[0] == all[0]);
+    REQUIRE(continuation.size() == all.size() - 1);
+    for (size_t i = 0; i < continuation.size(); ++i)
+        CHECK(continuation[i] == all[i + 1]);
+
+    // An old marker must restart by reopening and scanning to that marker.
+    ext4_dir restart;
+    REQUIRE(ext4_dir_open(&restart, "/test_cursor/") == EOK);
+    bool found_marker = false;
+    while ((entry = ext4_dir_entry_next(&restart)) != nullptr) {
+        std::string name(reinterpret_cast<const char*>(entry->name),
+                         entry->name_length);
+        if (name == all[0]) {
+            found_marker = true;
+            break;
+        }
+    }
+    CHECK(found_marker);
+    ext4_dir_close(&restart);
+
+    ext4_umount("/test_cursor/");
+    ext4_device_unregister("test_cursor");
+    destroy_file_blockdev(bdev);
+}
+
+TEST_CASE("raw inode metadata covers files directories symlinks and errors",
+          "[blockdev][ext4][metadata]")
+{
+    if (!test_image_exists())
+        SKIP("test.img fixture is not present");
+
+    char temp_path[MAX_PATH] = {};
+    char temp_dir[MAX_PATH] = {};
+    REQUIRE(GetTempPathA(sizeof(temp_dir), temp_dir) != 0);
+    REQUIRE(GetTempFileNameA(temp_dir, "e4w", 0, temp_path) != 0);
+    DeleteFileA(temp_path);
+    REQUIRE(CopyFileA(EXT4W_TEST_IMAGE, temp_path, FALSE) != FALSE);
+
+    struct ext4_blockdev* bdev = create_file_blockdev(temp_path);
+    REQUIRE(bdev != nullptr);
+    REQUIRE(ext4_device_register(bdev, "test_raw_meta") == EOK);
+    REQUIRE(ext4_mount("test_raw_meta", "/test_raw_meta/", false) == EOK);
+
+    REQUIRE(ext4_dir_mk("/test_raw_meta/meta_dir") == EOK);
+    ext4_file file;
+    REQUIRE(ext4_fopen(&file, "/test_raw_meta/meta_file", "wb") == EOK);
+    const char contents[] = "abc";
+    size_t bytes_written = 0;
+    REQUIRE(ext4_fwrite(&file, contents, sizeof(contents) - 1,
+                        &bytes_written) == EOK);
+    REQUIRE(bytes_written == sizeof(contents) - 1);
+    REQUIRE(ext4_fclose(&file) == EOK);
+    REQUIRE(ext4_mode_set("/test_raw_meta/meta_file", 0444) == EOK);
+    REQUIRE(ext4_fsymlink("/test_raw_meta/meta_file",
+                          "/test_raw_meta/meta_link") == EOK);
+
+    struct ext4_inode inode;
+    uint32_t inode_number = 0;
+    REQUIRE(read_raw_inode("/test_raw_meta/meta_file", &inode,
+                           &inode_number));
+    CHECK(inode_number != 0);
+    CHECK((to_le16(inode.mode) & EXT4_INODE_MODE_TYPE_MASK) ==
+          EXT4_INODE_MODE_FILE);
+    CHECK((to_le16(inode.mode) & 0777) == 0444);
+    CHECK((static_cast<uint64_t>(to_le32(inode.size_hi)) << 32 |
+           to_le32(inode.size_lo)) == 3);
+    uint32_t expected_time = 0;
+    REQUIRE(ext4_atime_get("/test_raw_meta/meta_file", &expected_time) == EOK);
+    CHECK(to_le32(inode.access_time) == expected_time);
+    REQUIRE(ext4_mtime_get("/test_raw_meta/meta_file", &expected_time) == EOK);
+    CHECK(to_le32(inode.modification_time) == expected_time);
+    REQUIRE(ext4_ctime_get("/test_raw_meta/meta_file", &expected_time) == EOK);
+    CHECK(to_le32(inode.change_inode_time) == expected_time);
+    REQUIRE(ext4_crtime_get("/test_raw_meta/meta_file", &expected_time) == EOK);
+    CHECK(to_le32(inode.crtime) == expected_time);
+
+    REQUIRE(read_raw_inode("/test_raw_meta/", &inode));
+    CHECK(to_le32(inode.access_time) > 0);
+    CHECK(to_le32(inode.modification_time) > 0);
+    CHECK(to_le32(inode.change_inode_time) > 0);
+
+    REQUIRE(read_raw_inode("/test_raw_meta/meta_dir", &inode));
+    CHECK((to_le16(inode.mode) & EXT4_INODE_MODE_TYPE_MASK) ==
+          EXT4_INODE_MODE_DIRECTORY);
+
+    REQUIRE(read_raw_inode("/test_raw_meta/meta_link", &inode));
+    CHECK((to_le16(inode.mode) & EXT4_INODE_MODE_TYPE_MASK) ==
+          EXT4_INODE_MODE_SOFTLINK);
+
+    CHECK_FALSE(read_raw_inode("/test_raw_meta/does_not_exist", &inode));
+
+    CHECK(ext4_fremove("/test_raw_meta/meta_link") == EOK);
+    CHECK(ext4_fremove("/test_raw_meta/meta_file") == EOK);
+    CHECK(ext4_dir_rm("/test_raw_meta/meta_dir") == EOK);
+    CHECK(ext4_umount("/test_raw_meta/") == EOK);
+    CHECK(ext4_device_unregister("test_raw_meta") == EOK);
+    destroy_file_blockdev(bdev);
+    DeleteFileA(temp_path);
+}
+
 // ============================================================
 //  Error handling
 // ============================================================
@@ -256,7 +473,7 @@ TEST_CASE("ext4_device_register with null name fails", "[blockdev][ext4][error]"
     // lwext4 may accept nullptr bdev (implementation detail), so instead
     // test that registering with duplicate name fails
     struct ext4_blockdev* bdev = create_file_blockdev(
-        "C:/Users/Mateus/Ext4Windows/test.img");
+        EXT4W_TEST_IMAGE);
     REQUIRE(bdev != nullptr);
 
     int rc1 = ext4_device_register(bdev, "dup_test");

@@ -38,6 +38,11 @@ struct Ext4FileContext {
     bool closed;         // Set by OnCleanup+delete; OnClose just frees memory
     ext4_file file;      // Used for files
     ext4_dir dir;        // Used for directories
+    bool dir_cursor_open = false;
+    bool dir_cursor_valid = false;
+    bool dir_cursor_pending = false;
+    std::wstring dir_last_marker;
+    std::string dir_pending_name;
 };
 
 class Ext4FileSystem {
@@ -117,6 +122,8 @@ private:
     // Helpers
     static Ext4FileSystem* GetSelf(FSP_FILE_SYSTEM* FileSystem);
     NTSTATUS FillFileInfo(const char* path, FSP_FSCTL_FILE_INFO* FileInfo);
+    static void ResetDirectoryCursor(Ext4FileContext* ctx);
+    void InvalidateDirectoryCursors();
     static std::string WideToUtf8(const wchar_t* wide);
     std::string ToExt4Path(const wchar_t* win_path);
 

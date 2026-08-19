@@ -44,6 +44,9 @@ target_compile_definitions(test_format_size PRIVATE UNICODE _UNICODE NOMINMAX)
 
 # --- Integration tests (need lwext4 + block device code) ---
 
+set(EXT4W_TEST_IMAGE "${CMAKE_SOURCE_DIR}/test.img" CACHE FILEPATH
+    "Path to an ext4 image used by block-device integration tests")
+
 add_executable(test_blockdev
     test_blockdev.cpp
     ${CMAKE_SOURCE_DIR}/src/blockdev_file.cpp
@@ -51,10 +54,13 @@ add_executable(test_blockdev
 )
 target_include_directories(test_blockdev PRIVATE ${TEST_INCLUDES})
 target_link_libraries(test_blockdev PRIVATE catch2_main lwext4)
-target_compile_definitions(test_blockdev PRIVATE UNICODE _UNICODE NOMINMAX)
+target_compile_definitions(test_blockdev PRIVATE
+    UNICODE _UNICODE NOMINMAX
+    EXT4W_TEST_IMAGE="${EXT4W_TEST_IMAGE}"
+)
 
-# Register all tests with CTest
-enable_testing()
+# Register all tests with CTest. Testing is enabled by the top-level project so
+# CMake also generates build/CTestTestfile.cmake for root-level discovery.
 add_test(NAME validation    COMMAND test_validation)
 add_test(NAME string_utils  COMMAND test_string_utils)
 add_test(NAME timestamps    COMMAND test_timestamps)

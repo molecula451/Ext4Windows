@@ -15,6 +15,7 @@
 // with this program; if not, see <https://www.gnu.org/licenses/>.
 
 #include "blockdev_file.hpp"
+#include "latency_trace.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -70,7 +71,16 @@ static int file_bread(struct ext4_blockdev* bdev, void* buf, uint64_t blk_id,
         return EIO;
 
     size_t bytes = static_cast<size_t>(blk_cnt) * BLOCK_SIZE;
-    if (fread(buf, 1, bytes, data->file) != bytes)
+    const bool trace_read = latency_trace::enabled();
+    latency_trace::clock::time_point read_start;
+    if (trace_read)
+        read_start = latency_trace::clock::now();
+    const size_t bytes_read = fread(buf, 1, bytes, data->file);
+    if (trace_read) {
+        latency_trace::record_raw_read("fread", latency_trace::elapsed_us(read_start),
+                                       blk_cnt, bytes, bytes_read == bytes);
+    }
+    if (bytes_read != bytes)
         return EIO;
 
     return EOK;

@@ -95,21 +95,15 @@ static void init_console()
 }
 
 // ═══════════════════════════════════════════════════════════
-// Internationalization (i18n)
-//
-// Supports 8 languages:
-//   0 = English      1 = Portugues    2 = Espanol
-//   3 = Deutsch      4 = Francais     5 = Chinese
-//   6 = Japanese     7 = Russian
-//
-// tr() takes one string per language and returns the active one.
+// Config file (%APPDATA%\Ext4Windows\config.ini)
+// Simple key=value file for persisting user preferences.
 // ═══════════════════════════════════════════════════════════
 
-static int g_lang = 0;
 static int g_default_mode = 0;  // 0 = read-only, 1 = read-write
 
-// ── Config file (%APPDATA%\Ext4Windows\config.ini) ──────
-// Simple key=value file for persisting user preferences.
+// Keep existing call sites source-compatible while the interactive UI is
+// English-only. Only the first (English) string is ever selected.
+#define tr(english, ...) (english)
 
 static std::string get_config_path()
 {
@@ -137,9 +131,7 @@ static void load_config()
     while (fgets(line, sizeof(line), f)) {
         char key[64] = {}, val[64] = {};
         if (sscanf(line, "%63[^=]=%63s", key, val) == 2) {
-            if (strcmp(key, "language") == 0)
-                g_lang = atoi(val);
-            else if (strcmp(key, "default_mode") == 0)
+            if (strcmp(key, "default_mode") == 0)
                 g_default_mode = atoi(val);
             else if (strcmp(key, "debug") == 0)
                 g_debug = atoi(val);
@@ -148,7 +140,6 @@ static void load_config()
     fclose(f);
 
     // Validate ranges
-    if (g_lang < 0 || g_lang > 7) g_lang = 0;
     if (g_default_mode < 0 || g_default_mode > 1) g_default_mode = 0;
 }
 
@@ -160,7 +151,6 @@ static void save_config()
     FILE* f = fopen(path.c_str(), "w");
     if (!f) return;
 
-    fprintf(f, "language=%d\n", g_lang);
     fprintf(f, "default_mode=%d\n", g_default_mode);
     fprintf(f, "debug=%d\n", g_debug ? 1 : 0);
     fclose(f);
@@ -205,16 +195,6 @@ static void toggle_autostart()
             RegCloseKey(key);
         }
     }
-}
-
-static const char* tr(const char* en, const char* pt,
-                      const char* es, const char* de,
-                      const char* fr, const char* zh,
-                      const char* ja, const char* ru = nullptr)
-{
-    const char* t[] = {en, pt, es, de, fr, zh, ja, ru};
-    // Fallback to English if translation is missing (nullptr)
-    return t[g_lang] ? t[g_lang] : en;
 }
 
 static bool read_line(char* buf, int max_chars)
@@ -455,25 +435,18 @@ static void print_main_menu()
         "\xd0\xa0\xd0\xb0\xd0\xb7\xd0\xbc\xd0\xbe\xd0\xbd\xd1\x82\xd0\xb8\xd1\x80\xd0\xbe\xd0\xb2\xd0\xb0\xd1\x82\xd1\x8c \xd0\xb4\xd0\xb8\xd1\x81\xd0\xba"));
 
     set_color(CLR_ORANGE); printf("    [5] "); set_color(CLR_WHITE);
-    printf("%s\n", tr("Language", "Idioma", "Idioma",
-        "Sprache", "Langue",
-        "\xe8\xaf\xad\xe8\xa8\x80",
-        "\xe8\xa8\x80\xe8\xaa\x9e",
-        "\xd0\xaf\xd0\xb7\xd1\x8b\xd0\xba"));
-
-    set_color(CLR_ORANGE); printf("    [6] "); set_color(CLR_WHITE);
     printf("%s\n", tr("Settings", "Configuracoes", "Configuracion",
         "Einstellungen", "Parametres",
         "\xe8\xae\xbe\xe7\xbd\xae",
         "\xe8\xa8\xad\xe5\xae\x9a",
         "\xd0\x9d\xd0\xb0\xd1\x81\xd1\x82\xd1\x80\xd0\xbe\xd0\xb9\xd0\xba\xd0\xb8"));
 
-    set_color(CLR_ORANGE); printf("    [7] "); set_color(CLR_WHITE);
+    set_color(CLR_ORANGE); printf("    [6] "); set_color(CLR_WHITE);
     printf("%s\n", tr("Help", "Ajuda", "Ayuda", "Hilfe", "Aide",
         "\xe5\xb8\xae\xe5\x8a\xa9", "\xe3\x83\x98\xe3\x83\xab\xe3\x83\x97",
         "\xd0\x9f\xd0\xbe\xd0\xbc\xd0\xbe\xd1\x89\xd1\x8c"));
 
-    set_color(CLR_ORANGE); printf("    [8] "); set_color(CLR_WHITE);
+    set_color(CLR_ORANGE); printf("    [7] "); set_color(CLR_WHITE);
     printf("%s\n", tr("Quit", "Sair", "Salir", "Beenden", "Quitter",
         "\xe9\x80\x80\xe5\x87\xba", "\xe7\xb5\x82\xe4\xba\x86",
         "\xd0\x92\xd1\x8b\xd1\x85\xd0\xbe\xd0\xb4"));
@@ -1314,14 +1287,6 @@ static void do_help()
 
 static void do_settings()
 {
-    const char* lang_names[] = {
-        "English", "Portugues", "Espanol", "Deutsch",
-        "Francais",
-        "\xe4\xb8\xad\xe6\x96\x87",
-        "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e",
-        "\xd0\xa0\xd1\x83\xd1\x81\xd1\x81\xd0\xba\xd0\xb8\xd0\xb9"
-    };
-
     while (true) {
         printf("\n");
         print_divider();
@@ -1337,18 +1302,8 @@ static void do_settings()
         reset_color();
         printf("\n");
 
-        // [1] Language
+        // [1] Default mode
         set_color(CLR_ORANGE); printf("    [1] "); set_color(CLR_WHITE);
-        printf("%s: ", tr("Language", "Idioma", "Idioma",
-            "Sprache", "Langue",
-            "\xe8\xaf\xad\xe8\xa8\x80", "\xe8\xa8\x80\xe8\xaa\x9e",
-            "\xd0\xaf\xd0\xb7\xd1\x8b\xd0\xba"));
-        set_color(CLR_GREEN);
-        printf("%s\n", lang_names[g_lang]);
-        reset_color();
-
-        // [2] Default mode
-        set_color(CLR_ORANGE); printf("    [2] "); set_color(CLR_WHITE);
         printf("%s: ", tr("Default mode", "Modo padrao", "Modo predeterminado",
             "Standardmodus", "Mode par defaut",
             "\xe9\xbb\x98\xe8\xae\xa4\xe6\xa8\xa1\xe5\xbc\x8f",
@@ -1370,8 +1325,8 @@ static void do_settings()
                  "\xd0\xa2\xd0\xbe\xd0\xbb\xd1\x8c\xd0\xba\xd0\xbe \xd1\x87\xd1\x82\xd0\xb5\xd0\xbd\xd0\xb8\xd0\xb5"));
         reset_color();
 
-        // [3] Auto-start
-        set_color(CLR_ORANGE); printf("    [3] "); set_color(CLR_WHITE);
+        // [2] Auto-start
+        set_color(CLR_ORANGE); printf("    [2] "); set_color(CLR_WHITE);
         printf("%s: ", tr("Start on login", "Iniciar no login",
             "Iniciar al login", "Beim Login starten",
             "Demarrer a la connexion",
@@ -1388,8 +1343,8 @@ static void do_settings()
                  "\xd0\x92\xd0\xab\xd0\x9a\xd0\x9b"));
         reset_color();
 
-        // [4] Debug
-        set_color(CLR_ORANGE); printf("    [4] "); set_color(CLR_WHITE);
+        // [3] Debug
+        set_color(CLR_ORANGE); printf("    [3] "); set_color(CLR_WHITE);
         printf("Debug: ");
         set_color(g_debug ? CLR_GREEN : CLR_RED);
         printf("%s\n", g_debug
@@ -1416,43 +1371,14 @@ static void do_settings()
         if (!read_line(input, sizeof(input))) return;
 
         switch (input[0]) {
-            case '1': {
-                // Change language
-                const char* langs[] = {
-                    "English", "Portugues", "Espanol", "Deutsch",
-                    "Francais",
-                    "\xe4\xb8\xad\xe6\x96\x87",
-                    "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e",
-                    "\xd0\xa0\xd1\x83\xd1\x81\xd1\x81\xd0\xba\xd0\xb8\xd0\xb9"
-                };
-                printf("\n");
-                for (int i = 0; i < 8; i++) {
-                    set_color(CLR_ORANGE);
-                    printf("    [%d] ", i + 1);
-                    set_color(g_lang == i ? CLR_GREEN : CLR_WHITE);
-                    printf("%s%s\n", langs[i],
-                           g_lang == i ? " *" : "");
-                }
-                reset_color();
-                print_prompt();
-                char lang_input[64] = {};
-                if (read_line(lang_input, sizeof(lang_input))) {
-                    int choice = atoi(lang_input);
-                    if (choice >= 1 && choice <= 8) {
-                        g_lang = choice - 1;
-                        save_config();
-                    }
-                }
-                break;
-            }
-            case '2':
+            case '1':
                 g_default_mode = g_default_mode ? 0 : 1;
                 save_config();
                 break;
-            case '3':
+            case '2':
                 toggle_autostart();
                 break;
-            case '4':
+            case '3':
                 g_debug = !g_debug;
                 save_config();
                 break;
@@ -1467,42 +1393,8 @@ static void do_settings()
 }
 
 // ═══════════════════════════════════════════════════════════
-// Language Selection & Main Loop
+// Main Loop
 // ═══════════════════════════════════════════════════════════
-
-static int ask_language()
-{
-    printf("\n");
-    set_color(CLR_WHITE);
-    printf("  Select language:\n");
-    reset_color();
-    printf("\n");
-
-    const char* langs[] = {
-        "English", "Portugues", "Espanol",
-        "Deutsch", "Francais",
-        "\xe4\xb8\xad\xe6\x96\x87",
-        "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e",
-        "\xd0\xa0\xd1\x83\xd1\x81\xd1\x81\xd0\xba\xd0\xb8\xd0\xb9"
-    };
-
-    for (int i = 0; i < 8; i++) {
-        set_color(CLR_ORANGE);
-        printf("    [%d] ", i + 1);
-        set_color(CLR_WHITE);
-        printf("%s\n", langs[i]);
-    }
-
-    reset_color();
-    printf("\n");
-    print_prompt();
-
-    char input[64] = {};
-    if (!read_line(input, sizeof(input))) return 0;
-    int choice = atoi(input);
-    if (choice >= 1 && choice <= 8) return choice - 1;
-    return 0;  // default English
-}
 
 int interactive_main()
 {
@@ -1510,18 +1402,8 @@ int interactive_main()
     clear_screen();
     print_banner();
 
-    // Load saved settings (language, default mode, debug).
-    // If a config file exists, skip the language selection screen.
+    // Load saved settings (default mode and debug).
     load_config();
-    std::string cfg = get_config_path();
-    FILE* cfg_test = fopen(cfg.c_str(), "r");
-    if (cfg_test) {
-        fclose(cfg_test);
-        // Config exists — use saved language
-    } else {
-        g_lang = ask_language();
-        save_config();
-    }
 
     ensure_server();
 
@@ -1554,16 +1436,9 @@ int interactive_main()
             case '2': do_scan_partitions(); break;
             case '3': do_status(); break;
             case '4': do_unmount(); break;
-            case '5': {
-                // Language selection — directly from the main menu
-                int new_lang = ask_language();
-                g_lang = new_lang;
-                save_config();
-                break;
-            }
-            case '6': do_settings(); break;
-            case '7': do_help(); break;
-            case '8':
+            case '5': do_settings(); break;
+            case '6': do_help(); break;
+            case '7':
             case 'q':
             case 'Q': {
                 printf("\n");
