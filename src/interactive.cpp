@@ -20,6 +20,7 @@
 #include "blockdev_partition.hpp"
 #include "ext4_filesystem.hpp"
 #include "debug_log.hpp"
+#include "banner.hpp"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -339,7 +340,8 @@ static void clear_screen()
     printf("\033[2J\033[H");
 }
 
-static void print_banner()
+#if 0 // Legacy duplicate banner; use Banner::print_banner instead.
+static void print_banner_legacy()
 {
     printf("\n");
     printf("  ___________         __     _____  __      __.__            .___\n");
@@ -363,6 +365,12 @@ static void print_banner()
     printf("  github.com/Mateuscruz19/Ext4Windows\n");
     reset_color();
     printf("\n");
+}
+#endif
+
+static void print_banner()
+{
+    Banner::print_banner();
 }
 
 static void print_divider()
