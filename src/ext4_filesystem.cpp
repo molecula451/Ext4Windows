@@ -552,8 +552,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnGetSecurityByName(FSP_FILE_SYSTEM* FileSystem,
         if (mode & 0100) owner_mask |= 0x001200A0;  // execute
         if (owner_mask == 0) owner_mask = 0x00120089; // fallback: read
         // Directories that are writable should allow deleting/renaming children.
-        if ((mode & EXT4_INODE_MODE_TYPE_MASK) == EXT4_INODE_MODE_DIRECTORY &&
-        (mode & 0200)) {
+        if ((mode & EXT4_INODE_MODE_TYPE_MASK) == EXT4_INODE_MODE_DIRECTORY &&(mode & 0200)) 
+        {
             owner_mask |= FILE_DELETE_CHILD;
         }
 
