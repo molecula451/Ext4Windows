@@ -176,6 +176,9 @@ MountManager::~MountManager()
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     for (auto& [letter, entry] : mounts_) {
         try {
+            if (entry->global_mount.published)
+                remove_global_mount(entry->global_mount.drive_letter,
+                                    entry->global_mount.nt_target);
             if (entry->fs)
                 entry->fs->Unmount();
         } catch (...) {}
@@ -189,7 +192,8 @@ MountManager::~MountManager()
 }
 
 std::string MountManager::MountImage(const std::wstring& image_path,
-                                      wchar_t drive_letter, bool read_write)
+                                      wchar_t drive_letter, bool read_write,
+                                      bool publish_global)
 {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
 
@@ -235,6 +239,13 @@ std::string MountManager::MountImage(const std::wstring& image_path,
         return msg;
     }
 
+    GlobalMountState global_state;
+    global_state.drive_letter = drive_letter;
+    if (publish_global && query_winfsp_target(drive_letter, &global_state.nt_target))
+        global_state.published = publish_global_mount(drive_letter, global_state.nt_target);
+    else if (publish_global)
+        dbg("GlobalMount: target lookup failed; local mount remains active");
+
     // Store the mount entry
     auto entry = std::make_unique<MountEntry>();
     entry->drive_letter = drive_letter;
@@ -243,6 +254,7 @@ std::string MountManager::MountImage(const std::wstring& image_path,
     entry->bdev = bdev;
     entry->destroy_fn = destroy_file_blockdev;
     entry->fs = std::move(fs);
+    entry->global_mount = std::move(global_state);
 
     mounts_[drive_letter] = std::move(entry);
     set_drive_icon(drive_letter);
@@ -256,7 +268,8 @@ std::string MountManager::MountImage(const std::wstring& image_path,
 }
 
 std::string MountManager::MountPartition(const std::wstring& device_path,
-                                          wchar_t drive_letter, bool read_write)
+                                          wchar_t drive_letter, bool read_write,
+                                          bool publish_global)
 {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
 
@@ -296,6 +309,13 @@ std::string MountManager::MountPartition(const std::wstring& device_path,
         return msg;
     }
 
+    GlobalMountState global_state;
+    global_state.drive_letter = drive_letter;
+    if (publish_global && query_winfsp_target(drive_letter, &global_state.nt_target))
+        global_state.published = publish_global_mount(drive_letter, global_state.nt_target);
+    else if (publish_global)
+        dbg("GlobalMount: target lookup failed; local mount remains active");
+
     // Store the mount entry
     auto entry = std::make_unique<MountEntry>();
     entry->drive_letter = drive_letter;
@@ -304,6 +324,7 @@ std::string MountManager::MountPartition(const std::wstring& device_path,
     entry->bdev = bdev;
     entry->destroy_fn = destroy_partition_blockdev;
     entry->fs = std::move(fs);
+    entry->global_mount = std::move(global_state);
 
     mounts_[drive_letter] = std::move(entry);
     set_drive_icon(drive_letter);
@@ -336,6 +357,9 @@ std::string MountManager::Unmount(wchar_t drive_letter)
     }
 
     auto& entry = it->second;
+    if (entry->global_mount.published)
+        remove_global_mount(entry->global_mount.drive_letter,
+                            entry->global_mount.nt_target);
     // Use try/catch: if the filesystem was already ejected by Windows,
     // the WinFsp handles may be invalid and Unmount could throw.
     try {
@@ -378,6 +402,9 @@ std::string MountManager::Status()
     }
     for (wchar_t letter : to_remove) {
         auto& entry = mounts_[letter];
+        if (entry->global_mount.published)
+            remove_global_mount(entry->global_mount.drive_letter,
+                                entry->global_mount.nt_target);
         try { if (entry->bdev && entry->destroy_fn) entry->destroy_fn(entry->bdev); }
         catch (...) {}
         mounts_.erase(letter);
@@ -413,6 +440,9 @@ std::string MountManager::Quit()
 
     // Unmount all
     for (auto& [letter, entry] : mounts_) {
+        if (entry->global_mount.published)
+            remove_global_mount(entry->global_mount.drive_letter,
+                                entry->global_mount.nt_target);
         if (entry->fs)
             entry->fs->Unmount();
         if (entry->bdev && entry->destroy_fn)
@@ -487,6 +517,7 @@ static std::string dispatch_command(MountManager& manager,
 
         // Determine if second token is RW flag or start of path
         bool read_write = false;
+        bool publish_global = false;
         std::string source;
         if (rw_or_path == "RW" || rw_or_path == "RO") {
             read_write = (rw_or_path == "RW");
@@ -495,6 +526,10 @@ static std::string dispatch_command(MountManager& manager,
             // Trim leading space left by getline after >>
             if (!source.empty() && source[0] == ' ')
                 source = source.substr(1);
+            if (source.rfind("GLOBAL ", 0) == 0) {
+                publish_global = true;
+                source = source.substr(7);
+            }
         } else {
             // No RW/RO flag — second token + rest of line is the path
             std::string rest;
@@ -521,17 +556,19 @@ static std::string dispatch_command(MountManager& manager,
         MultiByteToWideChar(CP_UTF8, 0, source.c_str(), -1,
                              wsource.data(), wlen);
 
-        return manager.MountImage(wsource, drive_letter, read_write);
+        return manager.MountImage(wsource, drive_letter, read_write, publish_global);
     }
 
     if (action == "MOUNT_PARTITION") {
         std::string device_path;
         std::string drive_str;
         std::string rw_flag;
+        std::string global_flag;
 
         // Read the rest of the line as device_path (may contain spaces)
         // Format: MOUNT_PARTITION <drive_letter> <RW|RO> <device_path>
         iss >> drive_str >> rw_flag;
+        iss >> global_flag;
         std::getline(iss, device_path);
         // Trim leading space left by getline after >>
         if (!device_path.empty() && device_path[0] == ' ')
@@ -557,7 +594,8 @@ static std::string dispatch_command(MountManager& manager,
         MultiByteToWideChar(CP_UTF8, 0, device_path.c_str(), -1,
                              wdevice.data(), wlen);
 
-        return manager.MountPartition(wdevice, drive_letter, read_write);
+        return manager.MountPartition(wdevice, drive_letter, read_write,
+                                       global_flag == "GLOBAL");
     }
 
     // SCAN is handled client-side (needs admin privileges that the

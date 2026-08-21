@@ -190,6 +190,9 @@ ext4windows mount path\to\image.img --rw
 
 # Mount with write support on specific letter
 ext4windows mount path\to\image.img X: --rw
+
+# Publish the same drive letter to Windows services and SMB
+ext4windows mount path\to\image.img X: --global
 ```
 
 ### Manage mounts
@@ -203,6 +206,15 @@ ext4windows unmount Z:
 
 # Scan for ext4 partitions on physical disks (requires admin)
 ext4windows scan
+
+### Global service visibility
+
+By default, a WinFsp drive letter is published in the interactive user's DOS
+device namespace. Windows services such as LanmanServer run outside that
+namespace, so they cannot see or share the drive even though the interactive
+user can browse it. Passing `--global` asks a short-lived SYSTEM helper to
+publish the same NT device target in the Global DOS namespace. If publication
+is denied or cancelled, the normal local mount remains usable.
 
 # Shut down the background server
 ext4windows quit

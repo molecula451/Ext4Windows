@@ -26,7 +26,8 @@
 #include "server.hpp"
 #include "client.hpp"
 #include "interactive.hpp"
-#include "gui/gui_main.hpp"
+#include "banner.hpp"
+#include "global_mount.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -48,62 +49,6 @@ static BOOL WINAPI console_ctrl_handler(DWORD type)
     return FALSE;
 }
 
-static void print_banner()
-{
-    printf("\n");
-    printf("  ___________         __     _____  __      __.__            .___\n");
-    printf("  \\_   _____/__  ____/  |_  /  |  |/  \\    /  \\__| ____    __| _/______  _  ________\n");
-    printf("   |    __)_\\  \\/  /\\   __\\/   |  |\\   \\/\\/   /  |/    \\  / __ |/  _ \\ \\/ \\/ /  ___/\n");
-    printf("   |        \\>    <  |  | /    ^   /\\        /|  |   |  \\/ /_/ (  <_> )     /\\___ \\\n");
-    printf("  /_______  /__/\\_ \\ |__| \\____   |  \\__/\\  / |__|___|  /\\____ |\\____/ \\/\\_//____  >\n");
-    printf("          \\/      \\/           |__|       \\/          \\/      \\/                 \\/\n");
-    printf("\n");
-    printf("  Mount ext4 Linux drives on Windows\n");
-    printf("  github.com/Mateuscruz19/Ext4Windows\n");
-    printf("\n");
-}
-
-static void print_welcome()
-{
-    print_banner();
-    printf("  HOW TO USE:\n");
-    printf("  1. Choose an ext4 image file (.img)\n");
-    printf("  2. Pick a drive letter (or let us pick one)\n");
-    printf("  3. Access your Linux files in File Explorer!\n");
-    printf("\n");
-    printf("  TIP: You can drag and drop a file into this window.\n");
-    printf("\n");
-    printf("  --------------------------------------------------------\n");
-    printf("\n");
-}
-
-static void print_usage()
-{
-    print_banner();
-    printf("  USAGE:\n");
-    printf("    ext4windows mount <path> [drive:] [--rw]   Mount via background server\n");
-    printf("    ext4windows unmount <drive:>                Unmount a drive\n");
-    printf("    ext4windows status                         Show active mounts\n");
-    printf("    ext4windows quit                           Stop server and unmount all\n");
-    printf("\n");
-    printf("  LEGACY (blocking, no server):\n");
-    printf("    ext4windows <image-file> [drive:] [--rw]   Mount and block terminal\n");
-    printf("    ext4windows --scan [drive:]                Detect ext4 partitions\n");
-    printf("\n");
-    printf("  EXAMPLES:\n");
-    printf("    ext4windows mount C:\\linux.img Z: --rw    Mount image (background)\n");
-    printf("    ext4windows status                        Show what's mounted\n");
-    printf("    ext4windows unmount Z:                    Unmount Z:\n");
-    printf("    ext4windows C:\\linux.img Z:               Legacy blocking mode\n");
-    printf("\n");
-    printf("  OPTIONS:\n");
-    printf("    --rw      Mount with read-write access (default: read-only)\n");
-    printf("    --debug   Print detailed debug log to stderr\n");
-    printf("    --scan    List ext4 partitions (legacy mode)\n");
-    printf("\n");
-    printf("  Run without arguments for interactive mode.\n");
-    printf("\n");
-}
 
 // Find the first available drive letter, starting from Z: going down.
 // Returns L'\0' if none found.
@@ -150,81 +95,37 @@ static void strip_quotes(wchar_t* path)
     }
 }
 
-// --- Internationalization (i18n) ---
-// 0 = English, 1 = Portuguese
-static int g_lang = 0;
-
-static const char* tr(const char* en, const char* pt)
-{
-    return g_lang == 1 ? pt : en;
-}
-
-static const wchar_t* tr(const wchar_t* en, const wchar_t* pt)
-{
-    return g_lang == 1 ? pt : en;
-}
-
-static int ask_language()
-{
-    printf("  Select language / Selecione o idioma:\n");
-    printf("\n");
-    printf("    [1] English\n");
-    printf("    [2] Portugues\n");
-    printf("\n");
-    printf("  > ");
-    fflush(stdout);
-
-    wchar_t input[64] = {};
-    if (!read_line(input, 64))
-        return 0;
-
-    if (input[0] == L'2')
-        return 1;
-    return 0;
-}
-
 static void print_help_text()
 {
     printf("\n");
     printf("  --------------------------------------------------------\n");
     printf("\n");
-    printf("  %s\n", tr(
-        "WHAT IS THIS?",
-        "O QUE E ISSO?"));
+    printf("  %s\n",
+        "WHAT IS THIS?");
     printf("\n");
-    printf("  %s\n", tr(
-        "  Ext4Windows lets you read Linux disks and partitions",
-        "  Ext4Windows permite ler discos e particoes Linux"));
-    printf("  %s\n", tr(
-        "  directly on Windows — no Linux installation needed.",
-        "  direto no Windows — sem precisar instalar Linux."));
+    printf("  %s\n",
+        "  Ext4Windows lets you read Linux disks and partitions");
+    printf("  %s\n",
+        "  directly on Windows — no Linux installation needed.");
     printf("\n");
-    printf("  %s\n", tr(
-        "  ext4 is the default filesystem of Linux (like NTFS is",
-        "  ext4 e o sistema de arquivos padrao do Linux (assim como"));
-    printf("  %s\n", tr(
-        "  for Windows). Windows can't read ext4 natively, but",
-        "  NTFS e para Windows). Windows nao le ext4 nativamente,"));
-    printf("  %s\n", tr(
-        "  this tool makes it possible.",
-        "  mas essa ferramenta torna isso possivel."));
+    printf("  %s\n",
+        "  ext4 is the default filesystem of Linux (like NTFS is");
+    printf("  %s\n",
+        "  for Windows). Windows can't read ext4 natively, but");
+    printf("  %s\n",
+        "  this tool makes it possible.");
     printf("\n");
-    printf("  %s\n", tr(
-        "  HOW IT WORKS:",
-        "  COMO FUNCIONA:"));
-    printf("  %s\n", tr(
-        "  1. You provide an ext4 image file (.img)",
-        "  1. Voce fornece um arquivo de imagem ext4 (.img)"));
-    printf("  %s\n", tr(
-        "  2. We mount it as a Windows drive (e.g. Z:)",
-        "  2. Nos montamos como um drive Windows (ex: Z:)"));
-    printf("  %s\n", tr(
-        "  3. Browse your Linux files in File Explorer!",
-        "  3. Navegue seus arquivos Linux no Explorador!"));
+    printf("  %s\n",
+        "  HOW IT WORKS:");
+    printf("  %s\n",
+        "  1. You provide an ext4 image file (.img)");
+    printf("  %s\n",
+        "  2. We mount it as a Windows drive (e.g. Z:)");
+    printf("  %s\n",
+        "  3. Browse your Linux files in File Explorer!");
     printf("\n");
-    printf("  %s\n", tr(
-        "  Supports read-only and read-write modes.",
-        "  Suporta modos somente leitura e leitura/escrita."));
+    printf("  %s\n",
+        "  Supports read-only and read-write modes.");
     printf("\n");
     printf("  --------------------------------------------------------\n");
     printf("\n");
@@ -233,15 +134,12 @@ static void print_help_text()
 // Ask the user for the image path interactively.
 static bool ask_image_path(wchar_t* out, int max_chars)
 {
-    printf("  %s\n", tr(
-        "IMAGE FILE",
-        "ARQUIVO DE IMAGEM"));
-    printf("  %s\n", tr(
-        "Enter the path to your ext4 image (.img):",
-        "Digite o caminho do seu arquivo ext4 (.img):"));
-    printf("  %s\n", tr(
-        "(TIP: you can drag and drop the file here)",
-        "(DICA: voce pode arrastar e soltar o arquivo aqui)"));
+    printf("  %s\n",
+        "IMAGE FILE");
+    printf("  %s\n",
+        "Enter the path to your ext4 image (.img):");
+    printf("  %s\n",
+        "(TIP: you can drag and drop the file here)");
     printf("\n");
     printf("  > ");
     fflush(stdout);
@@ -259,19 +157,16 @@ static bool ask_drive_letter(wchar_t* out, int max_chars)
     wchar_t free_letter = find_free_drive_letter();
 
     printf("\n");
-    printf("  %s\n", tr(
-        "DRIVE LETTER",
-        "LETRA DO DRIVE"));
+    printf("  %s\n",
+        "DRIVE LETTER");
 
     if (free_letter) {
-        printf("  %s (%c:):\n", tr(
+        printf("  %s (%c:):\n",
             "Choose a letter or press Enter for auto",
-            "Escolha uma letra ou pressione Enter para auto"),
             (char)free_letter);
     } else {
-        printf("  %s:\n", tr(
-            "Choose a drive letter (A-Z)",
-            "Escolha uma letra de drive (A-Z)"));
+        printf("  %s:\n",
+            "Choose a drive letter (A-Z)");
     }
     printf("\n");
     printf("  > ");
@@ -286,17 +181,15 @@ static bool ask_drive_letter(wchar_t* out, int max_chars)
     } else if (input[0] != L'\0') {
         wchar_t letter = towupper(input[0]);
         if (letter < L'A' || letter > L'Z') {
-            printf("\n  %s '%c'.\n", tr(
+            printf("\n  %s '%c'.\n",
                 "Error: invalid drive letter:",
-                "Erro: letra de drive invalida:"),
                 (char)input[0]);
             return false;
         }
         swprintf(out, max_chars, L"%c:", letter);
     } else {
-        printf("\n  %s\n", tr(
-            "Error: no free drive letters available.",
-            "Erro: nenhuma letra de drive disponivel."));
+        printf("\n  %s\n",
+            "Error: no free drive letters available.");
         return false;
     }
 
@@ -307,15 +200,12 @@ static bool ask_drive_letter(wchar_t* out, int max_chars)
 static bool ask_read_write()
 {
     printf("\n");
-    printf("  %s\n", tr(
-        "ACCESS MODE",
-        "MODO DE ACESSO"));
-    printf("  %s\n", tr(
-        "  [1] Read-only  (safe, cannot modify files)",
-        "  [1] Somente leitura  (seguro, nao modifica arquivos)"));
-    printf("  %s\n", tr(
-        "  [2] Read-write (can create, edit and delete files)",
-        "  [2] Leitura e escrita (pode criar, editar e deletar arquivos)"));
+    printf("  %s\n",
+        "ACCESS MODE");
+    printf("  %s\n",
+        "  [1] Read-only  (safe, cannot modify files)");
+    printf("  %s\n",
+        "  [2] Read-write (can create, edit and delete files)");
     printf("\n");
     printf("  > ");
     fflush(stdout);
@@ -331,7 +221,7 @@ static bool ask_read_write()
 // Wait for user to press Enter (keeps the window open after errors).
 static void pause_before_exit()
 {
-    printf("\n%s", tr("Press Enter to exit...", "Pressione Enter para sair..."));
+    printf("\n%s", "Press Enter to exit...");
     fflush(stdout);
     getwchar();
 }
@@ -355,25 +245,20 @@ static int mount_and_wait(struct ext4_blockdev* bdev,
     if (!NT_SUCCESS(status)) {
         printf("\n\n");
         if (status == 0xC0000035) {
-            wprintf(L"  %s %s\n", tr(
+            wprintf(L"  %s %s\n",
                 L"Error: drive already in use:",
-                L"Erro: drive ja esta em uso:"),
                 mount_point);
-            printf("  %s\n", tr(
-                "Pick a different letter.",
-                "Escolha outra letra."));
+            printf("  %s\n",
+                "Pick a different letter.");
         } else if (status == 0xC0000022) {
-            wprintf(L"  %s %s\n", tr(
+            wprintf(L"  %s %s\n",
                 L"Error: access denied for drive:",
-                L"Erro: acesso negado ao drive:"),
                 mount_point);
-            printf("  %s\n", tr(
-                "Try a different letter (like Z: or Y:).",
-                "Tente outra letra (como Z: ou Y:)."));
+            printf("  %s\n",
+                "Try a different letter (like Z: or Y:).");
         } else {
-            printf("  %s (0x%08lX)\n", tr(
+            printf("  %s (0x%08lX)\n",
                 "Error: failed to mount",
-                "Erro: falha ao montar"),
                 status);
         }
         destroy_fn(bdev);
@@ -384,20 +269,18 @@ static int mount_and_wait(struct ext4_blockdev* bdev,
     printf(" OK!\n");
     printf("\n");
     wprintf(L"  %s %s\\ (%s)\n",
-        tr(L"Mounted at", L"Montado em"),
+        L"Mounted at",
         mount_point,
         read_only
-            ? tr(L"read-only", L"somente leitura")
-            : tr(L"read-write", L"leitura e escrita"));
+            ? L"read-only"
+            : L"read-write");
     printf("\n");
 
     if (interactive) {
-        printf("  %s\n", tr(
-            "Your Linux files are now in File Explorer!",
-            "Seus arquivos Linux estao no Explorador de Arquivos!"));
-        printf("  %s\n", tr(
-            "Press Enter here to unmount and exit.",
-            "Pressione Enter aqui para desmontar e sair."));
+        printf("  %s\n",
+            "Your Linux files are now in File Explorer!");
+        printf("  %s\n",
+            "Press Enter here to unmount and exit.");
         printf("\n");
 
         g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -407,9 +290,8 @@ static int mount_and_wait(struct ext4_blockdev* bdev,
         HANDLE handles[] = { stdin_handle, g_stop_event };
         WaitForMultipleObjects(2, handles, FALSE, INFINITE);
     } else {
-        printf("  %s\n", tr(
-            "Press Ctrl+C to unmount.",
-            "Pressione Ctrl+C para desmontar."));
+        printf("  %s\n",
+            "Press Ctrl+C to unmount.");
         printf("\n");
 
         g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -418,7 +300,7 @@ static int mount_and_wait(struct ext4_blockdev* bdev,
     }
 
     // Cleanup
-    printf("  %s", tr("Unmounting...", "Desmontando..."));
+    printf("  %s", "Unmounting...");
     fflush(stdout);
     fs.Unmount();
     destroy_fn(bdev);
@@ -444,9 +326,8 @@ static int run(const wchar_t* image_path, const wchar_t* mount_point,
 
     // Validate the image file exists
     if (!file_exists(image_path)) {
-        printf("\n  %s %s\n", tr(
+        printf("\n  %s %s\n",
             "Error: file not found:",
-            "Erro: arquivo nao encontrado:"),
             image_path_utf8);
         if (interactive) pause_before_exit();
         return 1;
@@ -455,22 +336,20 @@ static int run(const wchar_t* image_path, const wchar_t* mount_point,
     printf("\n");
     printf("  --------------------------------------------------------\n");
     printf("\n");
-    printf("  %s %s\n", tr("Image:", "Imagem:"), image_path_utf8);
-    wprintf(L"  %s %s\\\n", tr(L"Mount:", L"Drive:"), mount_point);
+    printf("  %s %s\n", "Image:", image_path_utf8);
+    wprintf(L"  %s %s\\\n", L"Mount:", mount_point);
     printf("\n");
 
     // Create block device backed by the image file
-    printf("  %s", tr("Mounting...", "Montando..."));
+    printf("  %s", "Mounting...");
     fflush(stdout);
 
     struct ext4_blockdev* bdev = create_file_blockdev(image_path_utf8);
     if (!bdev) {
-        printf("\n\n  %s\n", tr(
-            "Error: could not open the image file.",
-            "Erro: nao foi possivel abrir o arquivo de imagem."));
-        printf("  %s\n", tr(
-            "Is it a valid ext4 image?",
-            "E uma imagem ext4 valida?"));
+        printf("\n\n  %s\n",
+            "Error: could not open the image file.");
+        printf("  %s\n",
+            "Is it a valid ext4 image?");
         if (interactive) pause_before_exit();
         return 1;
     }
@@ -492,18 +371,16 @@ static int run_partition(const wchar_t* device_path,
     printf("\n");
     printf("  --------------------------------------------------------\n");
     printf("\n");
-    wprintf(L"  %s %s\n", tr(L"Partition:", L"Particao:"), display_name);
-    wprintf(L"  %s %s\\\n", tr(L"Mount:", L"Drive:"), mount_point);
+    wprintf(L"  %s %s\n", L"Partition:", display_name);
+    wprintf(L"  %s %s\\\n", L"Mount:", mount_point);
     if (read_only) {
-        printf("  %s\n", tr("Mode: read-only (safe)",
-                             "Modo: somente leitura (seguro)"));
+        printf("  %s\n", "Mode: read-only (safe)");
     } else {
-        printf("  %s\n", tr("Mode: read-write",
-                             "Modo: leitura e escrita"));
+        printf("  %s\n", "Mode: read-write");
     }
     printf("\n");
 
-    printf("  %s", tr("Mounting...", "Montando..."));
+    printf("  %s", "Mounting...");
     fflush(stdout);
 
     struct ext4_blockdev* bdev = nullptr;
@@ -520,12 +397,10 @@ static int run_partition(const wchar_t* device_path,
     }
 
     if (!bdev) {
-        printf("\n\n  %s\n", tr(
-            "Error: could not open the partition.",
-            "Erro: nao foi possivel abrir a particao."));
-        printf("  %s\n", tr(
-            "Make sure you approved the Administrator prompt.",
-            "Certifique-se de aprovar o prompt de Administrador."));
+        printf("\n\n  %s\n",
+            "Error: could not open the partition.");
+        printf("  %s\n",
+            "Make sure you approved the Administrator prompt.");
         if (interactive) pause_before_exit();
         return 1;
     }
@@ -573,9 +448,8 @@ static std::vector<PartitionInfo> scan_with_elevation()
 
     std::wstring args = L"--scan-save \"" + temp_file + L"\"";
 
-    printf("  %s\n", tr(
-        "Requesting Administrator access to scan disks...",
-        "Solicitando acesso de Administrador para escanear discos..."));
+    printf("  %s\n",
+        "Requesting Administrator access to scan disks...");
     printf("\n");
 
     SHELLEXECUTEINFOW sei = {};
@@ -589,9 +463,8 @@ static std::vector<PartitionInfo> scan_with_elevation()
     if (!ShellExecuteExW(&sei)) {
         DWORD err = GetLastError();
         if (err == ERROR_CANCELLED) {
-            printf("  %s\n", tr(
-                "Administrator access was denied.",
-                "Acesso de Administrador foi negado."));
+            printf("  %s\n",
+                "Administrator access was denied.");
         }
         return results;
     }
@@ -659,9 +532,8 @@ static HANDLE open_device_elevated(const wchar_t* device_path, bool read_only)
     if (!read_only)
         args += L" --rw";
 
-    printf("  %s\n", tr(
-        "Requesting Administrator access to open partition...",
-        "Solicitando acesso de Administrador para abrir particao..."));
+    printf("  %s\n",
+        "Requesting Administrator access to open partition...");
 
     SHELLEXECUTEINFOW sei = {};
     sei.cbSize = sizeof(sei);
@@ -672,9 +544,8 @@ static HANDLE open_device_elevated(const wchar_t* device_path, bool read_only)
     sei.nShow = SW_HIDE;
 
     if (!ShellExecuteExW(&sei)) {
-        printf("  %s\n", tr(
-            "Administrator access was denied.",
-            "Acesso de Administrador foi negado."));
+        printf("  %s\n",
+            "Administrator access was denied.");
         return INVALID_HANDLE_VALUE;
     }
 
@@ -770,9 +641,8 @@ static int do_scan(const wchar_t* mount_point, bool interactive,
                    bool read_only)
 {
     printf("\n");
-    printf("  %s\n", tr(
-        "Scanning for ext4 partitions...",
-        "Buscando particoes ext4..."));
+    printf("  %s\n",
+        "Scanning for ext4 partitions...");
     printf("\n");
 
     // Scan for partitions — elevates automatically if needed
@@ -784,16 +654,14 @@ static int do_scan(const wchar_t* mount_point, bool interactive,
     }
 
     if (partitions.empty()) {
-        printf("  %s\n", tr(
-            "No ext4 partitions found.",
-            "Nenhuma particao ext4 encontrada."));
+        printf("  %s\n",
+            "No ext4 partitions found.");
         if (interactive) pause_before_exit();
         return 1;
     }
 
-    printf("  %s\n", tr(
-        "Found ext4 partitions:",
-        "Particoes ext4 encontradas:"));
+    printf("  %s\n",
+        "Found ext4 partitions:");
     printf("\n");
 
     for (size_t i = 0; i < partitions.size(); i++) {
@@ -804,9 +672,8 @@ static int do_scan(const wchar_t* mount_point, bool interactive,
     if (!interactive) {
         // CLI --scan mode: auto-mount first partition
         if (partitions.size() > 1) {
-            wprintf(L"  %s %s\n", tr(
+            wprintf(L"  %s %s\n",
                 L"Multiple partitions found. Using first:",
-                L"Multiplas particoes encontradas. Usando a primeira:"),
                 partitions[0].display_name.c_str());
         }
         return run_partition(partitions[0].device_path.c_str(),
@@ -815,9 +682,8 @@ static int do_scan(const wchar_t* mount_point, bool interactive,
     }
 
     // Interactive mode: let user pick
-    printf("  %s\n", tr(
-        "Choose a partition (or 0 to cancel):",
-        "Escolha uma particao (ou 0 para cancelar):"));
+    printf("  %s\n",
+        "Choose a partition (or 0 to cancel):");
     printf("\n");
     printf("  > ");
     fflush(stdout);
@@ -828,14 +694,14 @@ static int do_scan(const wchar_t* mount_point, bool interactive,
 
     int num = _wtoi(input);
     if (num <= 0 || num > (int)partitions.size()) {
-        printf("\n  %s\n", tr("Cancelled.", "Cancelado."));
+        printf("\n  %s\n", "Cancelled.");
         return -1;
     }
 
     size_t choice = (size_t)(num - 1);
     auto& part = partitions[choice];
 
-    wprintf(L"\n  %s %s\n", tr(L"Selected:", L"Selecionado:"),
+    wprintf(L"\n  %s %s\n", L"Selected:",
             part.display_name.c_str());
 
     return run_partition(part.device_path.c_str(),
@@ -877,6 +743,7 @@ int wmain(int argc, wchar_t* argv[])
             wcscmp(argv[i], L"--server-daemon") == 0 ||
             wcscmp(argv[i], L"--scan-save") == 0 ||
             wcscmp(argv[i], L"--open-device") == 0 ||
+            wcscmp(argv[i], L"--global-helper") == 0 ||
             wcscmp(argv[i], L"--scan") == 0 ||
             wcscmp(argv[i], L"--tui") == 0) {
             subcmd_idx = i;
@@ -892,11 +759,19 @@ int wmain(int argc, wchar_t* argv[])
         if (wcscmp(subcmd, L"--help") == 0 ||
             wcscmp(subcmd, L"-h") == 0 ||
             wcscmp(subcmd, L"/?") == 0) {
-            print_usage();
+            Banner::print_usage();
             return 0;
         }
 
         // Server mode: relaunch as detached background process and exit
+        if (wcscmp(subcmd, L"--global-helper") == 0 &&
+            argc > subcmd_idx + 4) {
+            return run_global_mount_helper(argv[subcmd_idx + 1],
+                                           argv[subcmd_idx + 2],
+                                           argv[subcmd_idx + 3],
+                                           argv[subcmd_idx + 4]);
+        }
+
         if (wcscmp(subcmd, L"--server") == 0) {
             wchar_t exe_path[MAX_PATH] = {};
             GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
@@ -985,15 +860,14 @@ int wmain(int argc, wchar_t* argv[])
         if (mount_buf[0] == L'\0') {
             wchar_t letter = find_free_drive_letter();
             if (!letter) {
-                printf("  %s\n", tr(
-                    "Error: no free drive letters available.",
-                    "Erro: nenhuma letra de drive disponivel."));
+                printf("  %s\n",
+                    "Error: no free drive letters available.");
                 return 1;
             }
             swprintf(mount_buf, 8, L"%c:", letter);
         }
 
-        print_banner();
+        Banner::print_banner();
 
         if (cli_scan) {
             // --scan mode: auto-detect ext4 partitions
@@ -1001,7 +875,7 @@ int wmain(int argc, wchar_t* argv[])
         }
 
         if (!image_path) {
-            print_usage();
+            Banner::print_usage();
             return 1;
         }
 
@@ -1014,17 +888,8 @@ int wmain(int argc, wchar_t* argv[])
         return run(image_path, mount_buf, false, cli_read_only);
     }
 
-    // GUI mode: no arguments — launch the graphical interface.
-    // This is the main user experience when someone double-clicks the exe.
-    // The GUI uses WebView2 (Chromium embedded browser) with an HTML
-    // interface that communicates with the server via the same pipe protocol.
-    //
-    // Use --tui to force the old terminal-based interactive mode:
-    //   ext4windows --tui
-    for (int i = 1; i < argc; i++) {
-        if (wcscmp(argv[i], L"--tui") == 0)
-            return interactive_main();
-    }
-
-    return gui_main();
+    // No arguments: use the dependency-free console interface. A native
+    // Windows UI can replace this entry point without affecting filesystem
+    // or server functionality.
+    return interactive_main();
 }

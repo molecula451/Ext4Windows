@@ -24,6 +24,7 @@
 #include <functional>
 
 #include "ext4_filesystem.hpp"
+#include "global_mount.hpp"
 
 extern "C" {
 #include <ext4_blockdev.h>
@@ -37,6 +38,7 @@ struct MountEntry {
     struct ext4_blockdev* bdev;
     void (*destroy_fn)(struct ext4_blockdev*);
     std::unique_ptr<Ext4FileSystem> fs;
+    GlobalMountState global_mount;
 };
 
 // Forward declaration for TrayIcon (defined in tray_icon.hpp)
@@ -52,12 +54,14 @@ public:
     // Mount an image file on the given drive letter.
     // Returns "OK ..." or "ERROR ..." message.
     std::string MountImage(const std::wstring& image_path,
-                           wchar_t drive_letter, bool read_write);
+                           wchar_t drive_letter, bool read_write,
+                           bool publish_global = false);
 
     // Mount a raw disk partition on the given drive letter.
     // device_path is like "\\?\GLOBALROOT\Device\Harddisk1\Partition2".
     std::string MountPartition(const std::wstring& device_path,
-                               wchar_t drive_letter, bool read_write);
+                               wchar_t drive_letter, bool read_write,
+                               bool publish_global = false);
 
     // Unmount the filesystem on the given drive letter.
     std::string Unmount(wchar_t drive_letter);
